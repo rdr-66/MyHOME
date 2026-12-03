@@ -17,6 +17,7 @@ from homeassistant.components.button import DOMAIN as BUTTON
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR,
 )
+from homeassistant.components.alarm_control_panel import DOMAIN as ALARM_CONTROL_PANEL
 
 from OWNd.connection import OWNSession, OWNEventSession, OWNCommandSession, OWNGateway
 from OWNd.message import (
@@ -52,6 +53,7 @@ from .const import (
     DOMAIN,
     LOGGER,
 )
+from .alarm import MyHOMEAlarmState, parse_alarm_message, status_request
 from .myhome_device import MyHOMEEntity
 from .button import (
     DisableCommandButtonEntity,
@@ -105,6 +107,8 @@ class MyHOMEGatewayHandler:
         self.device_registry_id: str | None = None
         self.sending_workers: list[asyncio.Task] = []
         self.send_buffer = asyncio.Queue()
+        # Last known state of the burglar alarm system, shared by its entities.
+        self.alarm = MyHOMEAlarmState()
 
     @property
     def mac(self) -> str:
@@ -219,6 +223,12 @@ class MyHOMEGatewayHandler:
         LOGGER.info("%s Event listener connected.", self.log_id)
         self._set_connected(True)
 
+        # The control panel only reports changes, so whatever happened while
+        # nobody was listening has to be asked for. The answer arrives on this
+        # session like any other alarm message.
+        if ALARM_CONTROL_PANEL in self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS]:
+            await self.send_status_request(status_request())
+
         while not self._terminate_listener:
             message = await _event_session.get_next()
             LOGGER.debug("%s Message received: `%s`", self.log_id, message)
@@ -231,7 +241,10 @@ class MyHOMEGatewayHandler:
                 else:
                     self.hass.bus.async_fire("myhome_message_event", {"gateway": str(self.gateway.host), "message": str(message)})
 
-            if not isinstance(message, OWNMessage):
+            _alarm_message = parse_alarm_message(message)
+            if _alarm_message is not None:
+                self._handle_alarm_message(*_alarm_message)
+            elif not isinstance(message, OWNMessage):
                 LOGGER.warning(
                     "%s Data received is not a message: `%s`",
                     self.log_id,
@@ -436,6 +449,20 @@ class MyHOMEGatewayHandler:
                     self.log_id,
                     message,
                 )
+
+    def _handle_alarm_message(self, what: int, where: str) -> None:
+        """Record a burglar alarm message and refresh the alarm's entities."""
+        LOGGER.info(
+            "%s Alarm: %s (`*5*%s*%s##`).",
+            self.log_id,
+            self.alarm.update(what, where),
+            what,
+            where,
+        )
+        for _device in self.hass.data[DOMAIN][self.mac][CONF_PLATFORMS].get(ALARM_CONTROL_PANEL, {}).values():
+            for _entity in _device[CONF_ENTITIES].values():
+                if isinstance(_entity, MyHOMEEntity) and _entity.entity_id:
+                    _entity.handle_alarm_update()
 
     async def sending_loop(self, worker_id: int):
         """Keep a command worker running for as long as it is wanted.

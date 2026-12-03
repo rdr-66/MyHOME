@@ -33,8 +33,17 @@ from .const import (
     CONF_DEVICE_MODEL,
     CONF_DEVICE_CLASS,
     CONF_INVERTED,
+    CONF_ZONES,
     DOMAIN,
     LOGGER,
+)
+from .alarm import (
+    ALARM_WHO,
+    ARMABLE_ZONES,
+    MyHOMEAlarmState,
+    status_request,
+    zone_label,
+    zone_sensor_keys,
 )
 from .myhome_device import MyHOMEEntity
 from .gateway import MyHOMEGatewayHandler
@@ -51,6 +60,16 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     _configured_binary_sensors = hass.data[DOMAIN][config_entry.data[CONF_MAC]][CONF_PLATFORMS][PLATFORM]
 
     for _binary_sensor in _configured_binary_sensors.keys():
+        if _configured_binary_sensors[_binary_sensor][CONF_WHO] == ALARM_WHO:
+            _binary_sensors.extend(
+                _alarm_sensors(
+                    hass,
+                    _binary_sensor,
+                    _configured_binary_sensors[_binary_sensor],
+                    hass.data[DOMAIN][config_entry.data[CONF_MAC]][CONF_ENTITY],
+                )
+            )
+            continue
         _who = int(_configured_binary_sensors[_binary_sensor][CONF_WHO])
         _device_class = _configured_binary_sensors[_binary_sensor][CONF_DEVICE_CLASS]
         if _who == 25:
@@ -334,3 +353,160 @@ class MyHOMEMotionSensor(MyHOMEEntity, BinarySensorEntity, RestoreEntity):
         self._attr_force_update = True
         self.async_write_ha_state()
         self._attr_force_update = False
+
+
+def _alarm_sensors(hass, device_id: str, config: dict, gateway: MyHOMEGatewayHandler) -> list:
+    """Build the sensors of an alarm system: the system's own, then two per zone."""
+
+    def _sensor(key, name, device_class, is_on, attributes=None):
+        return MyHOMEAlarmSensor(
+            hass=hass,
+            name=config[CONF_NAME],
+            device_id=device_id,
+            who=config[CONF_WHO],
+            where=config[CONF_WHERE],
+            manufacturer=config[CONF_MANUFACTURER],
+            model=config[CONF_DEVICE_MODEL],
+            gateway=gateway,
+            key=key,
+            entity_name=name,
+            device_class=device_class,
+            is_on=is_on,
+            attributes=attributes,
+        )
+
+    sensors = [
+        _sensor("inserito", "Inserito", None, lambda alarm: alarm.armed),
+        _sensor(
+            "centrale",
+            "Centrale attiva",
+            None,
+            lambda alarm: None if alarm.system_state is None else alarm.system_state == "attiva",
+            lambda alarm: {
+                "stato": alarm.system_state,
+                "programmazione": alarm.programming,
+                "ultimo_guasto_collegamento": alarm.last_interconnection_failure,
+                "ultimo_guasto_collegamento_alle": alarm.last_interconnection_failure_at,
+            },
+        ),
+        _sensor("rete", "Alimentazione di rete", BinarySensorDeviceClass.POWER, lambda alarm: alarm.network),
+        _sensor(
+            "batteria",
+            "Batteria",
+            BinarySensorDeviceClass.BATTERY,
+            lambda alarm: None if alarm.battery is None else alarm.battery != "ok",
+            lambda alarm: {"stato": alarm.battery},
+        ),
+        _sensor(
+            "allarme-tecnico",
+            "Allarme tecnico",
+            BinarySensorDeviceClass.PROBLEM,
+            lambda alarm: None if alarm.armed is None else bool(alarm.technical_alarms),
+            lambda alarm: {"ausiliari": sorted(alarm.technical_alarms)},
+        ),
+    ]
+
+    for zone, zone_name in config[CONF_ZONES].items():
+        keys = zone_sensor_keys(zone)
+        label = zone_label(zone)
+        if zone in ARMABLE_ZONES:
+            sensors.append(
+                _sensor(
+                    keys[0],
+                    f"Zona {label} {zone_name} inserita",
+                    None,
+                    lambda alarm, zone=zone: alarm.zone_engaged.get(zone),
+                )
+            )
+        sensors.append(
+            _sensor(
+                keys[-1],
+                f"Zona {label} {zone_name} allarme",
+                BinarySensorDeviceClass.SAFETY,
+                # A zone that never reported an alarm is quiet, but only once
+                # the control panel has been heard from at all.
+                lambda alarm, zone=zone: None
+                if alarm.armed is None and zone not in alarm.zone_alarm
+                else zone in alarm.zone_alarm,
+                lambda alarm, zone=zone: {
+                    "tipo": alarm.zone_alarm.get(zone),
+                    "sensore": alarm.zone_alarm_sensor.get(zone),
+                },
+            )
+        )
+
+    return sensors
+
+
+class MyHOMEAlarmSensor(MyHOMEEntity, BinarySensorEntity):
+    """One reading of a burglar alarm system (WHO 5), kept by the gateway."""
+
+    def __init__(
+        self,
+        hass,
+        name: str,
+        device_id: str,
+        who: str,
+        where: str,
+        manufacturer: str,
+        model: str,
+        gateway: MyHOMEGatewayHandler,
+        key: str,
+        entity_name: str,
+        device_class,
+        is_on,
+        attributes=None,
+    ):
+        super().__init__(
+            hass=hass,
+            name=name,
+            platform=PLATFORM,
+            device_id=device_id,
+            who=who,
+            where=where,
+            manufacturer=manufacturer,
+            model=model,
+            gateway=gateway,
+        )
+        self._key = key
+        self._is_on = is_on
+        self._attributes = attributes
+        self._attr_name = entity_name
+        self._attr_device_class = device_class
+        self._attr_unique_id = f"{gateway.mac}-{self._device_id}-{key}"
+
+    @property
+    def _alarm(self) -> MyHOMEAlarmState:
+        return self._gateway_handler.alarm
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._is_on(self._alarm)
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        return self._attributes(self._alarm) if self._attributes else None
+
+    async def async_added_to_hass(self):
+        """Register with the device without asking for a status of its own.
+
+        The gateway asks the control panel for everything once it is
+        connected; one request per sensor would only repeat the same answer.
+        """
+        self._hass.data[DOMAIN][self._gateway_handler.mac][CONF_PLATFORMS][self._platform][self._device_id][CONF_ENTITIES][self._key] = self
+
+    async def async_will_remove_from_hass(self):
+        """When entity is removed from hass."""
+        if self._key in self._hass.data[DOMAIN][self._gateway_handler.mac][CONF_PLATFORMS][self._platform][self._device_id][CONF_ENTITIES]:
+            del self._hass.data[DOMAIN][self._gateway_handler.mac][CONF_PLATFORMS][self._platform][self._device_id][CONF_ENTITIES][self._key]
+
+    async def async_update(self):
+        """Update the entity.
+
+        Only used by the generic entity update service.
+        """
+        await self._gateway_handler.send_status_request(status_request())
+
+    def handle_alarm_update(self):
+        """Publish the gateway's latest view of the alarm system."""
+        self.async_write_ha_state()

@@ -29,6 +29,7 @@ from homeassistant.components.sensor import (
     DOMAIN as SENSOR,
 )
 from homeassistant.components.climate import DOMAIN as CLIMATE
+from homeassistant.components.alarm_control_panel import DOMAIN as ALARM_CONTROL_PANEL
 from homeassistant.const import CONF_NAME, CONF_MAC
 
 from .const import (
@@ -52,7 +53,12 @@ from .const import (
     CONF_COOLING_SUPPORT,
     CONF_STANDALONE,
     CONF_CENTRAL,
+    CONF_ZONES,
+    CONF_ARM_AWAY_SCRIPT,
+    CONF_ARM_HOME_SCRIPT,
+    CONF_DISARM_SCRIPT,
 )
+from .alarm import ALARM_WHO, SYSTEM_SENSOR_KEYS, ZONE_C, ZONE_F, zone_sensor_keys
 
 
 def format_mac(address: str) -> str:
@@ -172,6 +178,46 @@ class BusInterface:
         return "BusInterface(%s, msg=%r)" % ("String", self.msg)
 
 
+class AlarmZones:
+    """Map of alarm zone (0-8, C or F) to the name shown in Home Assistant."""
+
+    def __init__(self, msg=None):
+        self.msg = msg
+
+    def __call__(self, v):
+        if not isinstance(v, dict):
+            raise Invalid("Invalid zones, expecting a map of zone to name.")
+        zones = {}
+        for zone, name in v.items():
+            _zone = str(zone).upper()
+            if _zone in ("C", "F"):
+                _zone = ZONE_C if _zone == "C" else ZONE_F
+            elif _zone.isdigit() and 0 <= int(_zone) <= 8:
+                _zone = int(_zone)
+            else:
+                raise Invalid(f"Invalid alarm zone {zone}, it must be a number between 0 and 8, C or F.")
+            if not isinstance(name, str) or not name:
+                raise Invalid(f"Invalid name for alarm zone {zone}, it must be a string.")
+            zones[_zone] = name
+        return zones
+
+    def __repr__(self):
+        return "AlarmZones(%s, msg=%r)" % ("Dict", self.msg)
+
+
+class ScriptEntityId:
+    def __init__(self, msg=None):
+        self.msg = msg
+
+    def __call__(self, v):
+        if isinstance(v, str) and re.fullmatch(r"script\.[a-z0-9_]+", v):
+            return v
+        raise Invalid(f"Invalid script {v}, it must be a script entity id like 'script.name'.")
+
+    def __repr__(self):
+        return "ScriptEntityId(%s, msg=%r)" % ("String", self.msg)
+
+
 class MyHomeConfigSchema(Schema):
     def __call__(self, data):
         data = super().__call__(data)
@@ -201,6 +247,21 @@ class MyHomeConfigSchema(Schema):
                     for key, value in _rekeyed_data[data[gateway][CONF_MAC]][CONF_PLATFORMS][COVER].items():
                         if not value[CONF_WHERE].startswith("#"):
                             _rekeyed_data[data[gateway][CONF_MAC]][CONF_PLATFORMS][BUTTON][key] = value
+
+            # The alarm's sensors live on the binary_sensor platform but belong
+            # to the panel's device. Both platforms share the same device dict,
+            # as the buttons do with lights, so the gateway reaches every alarm
+            # entity through the panel's entry alone.
+            if ALARM_CONTROL_PANEL in _rekeyed_data[data[gateway][CONF_MAC]][CONF_PLATFORMS]:
+                _binary_sensors = _rekeyed_data[data[gateway][CONF_MAC]][CONF_PLATFORMS].setdefault(BINARY_SENSOR, {})
+                for key, value in _rekeyed_data[data[gateway][CONF_MAC]][CONF_PLATFORMS][ALARM_CONTROL_PANEL].items():
+                    value[CONF_ENTITIES][ALARM_CONTROL_PANEL] = {}
+                    for _sensor_key in SYSTEM_SENSOR_KEYS:
+                        value[CONF_ENTITIES][_sensor_key] = {}
+                    for _zone in value[CONF_ZONES]:
+                        for _sensor_key in zone_sensor_keys(_zone):
+                            value[CONF_ENTITIES][_sensor_key] = {}
+                    _binary_sensors[key] = value
 
         return _rekeyed_data
 
@@ -421,6 +482,22 @@ climate_schema = MyHomeDeviceSchema(
     }
 )
 
+alarm_control_panel_schema = MyHomeDeviceSchema(
+    {
+        Required(str): {
+            Optional(CONF_WHO, default=ALARM_WHO): ALARM_WHO,
+            Optional(CONF_WHERE, default="0"): All(Coerce(str), General()),
+            Required(CONF_NAME): str,
+            Optional(CONF_ZONES, default={}): AlarmZones(),
+            Optional(CONF_ARM_AWAY_SCRIPT): ScriptEntityId(),
+            Optional(CONF_ARM_HOME_SCRIPT): ScriptEntityId(),
+            Optional(CONF_DISARM_SCRIPT): ScriptEntityId(),
+            Optional(CONF_MANUFACTURER, default="BTicino S.p.A."): str,
+            Optional(CONF_DEVICE_MODEL): Coerce(str),
+        }
+    }
+)
+
 def post_processed(schema):
     """Wrap a schema so that its overridden ``__call__`` is always executed.
 
@@ -452,6 +529,7 @@ gateway_schema = Schema(
         Optional(BINARY_SENSOR): post_processed(binary_sensor_schema),
         Optional(SENSOR): post_processed(sensor_schema),
         Optional(CLIMATE): post_processed(climate_schema),
+        Optional(ALARM_CONTROL_PANEL): post_processed(alarm_control_panel_schema),
     }
 )
 
